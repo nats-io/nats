@@ -1118,6 +1118,59 @@ func TestListObjectStores(t *testing.T) {
 	}
 }
 
+func TestListObjectStoresStopsWhenContextDone(t *testing.T) {
+	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+		for i := 0; i < 3; i++ {
+			_, err := js.CreateObjectStore(context.Background(), jetstream.ObjectStoreConfig{Bucket: fmt.Sprintf("OBJS_%d", i)})
+			expectOk(t, err)
+		}
+
+		t.Run("names", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			objNames := js.ObjectStoreNames(ctx)
+			// Read one name, then stop reading and cancel the context.
+			<-objNames.Name()
+			cancel()
+			time.Sleep(100 * time.Millisecond)
+
+			select {
+			case name, ok := <-objNames.Name():
+				if ok {
+					t.Fatalf("Expected no more names after the context is done; got %q", name)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Timeout waiting for the names list to be closed")
+			}
+			if !errors.Is(objNames.Error(), context.Canceled) {
+				t.Fatalf("Expected error: %v; got: %v", context.Canceled, objNames.Error())
+			}
+		})
+
+		t.Run("statuses", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			objStores := js.ObjectStores(ctx)
+			// Read one status, then stop reading and cancel the context.
+			<-objStores.Status()
+			cancel()
+			time.Sleep(100 * time.Millisecond)
+
+			select {
+			case status, ok := <-objStores.Status():
+				if ok {
+					t.Fatalf("Expected no more statuses after the context is done; got %q", status.Bucket())
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Timeout waiting for the status list to be closed")
+			}
+			if !errors.Is(objStores.Error(), context.Canceled) {
+				t.Fatalf("Expected error: %v; got: %v", context.Canceled, objStores.Error())
+			}
+		})
+	})
+}
+
 func TestGetObjectDigestValue(t *testing.T) {
 	tests := []struct {
 		inputFile string

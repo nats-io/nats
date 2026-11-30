@@ -1443,6 +1443,59 @@ func TestListKeyValueStores(t *testing.T) {
 	}
 }
 
+func TestListKeyValueStoresStopsWhenContextDone(t *testing.T) {
+	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+		for i := 0; i < 3; i++ {
+			_, err := js.CreateKeyValue(context.Background(), jetstream.KeyValueConfig{Bucket: fmt.Sprintf("KVS_%d", i)})
+			expectOk(t, err)
+		}
+
+		t.Run("names", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			kvNames := js.KeyValueStoreNames(ctx)
+			// Read one name, then stop reading and cancel the context.
+			<-kvNames.Name()
+			cancel()
+			time.Sleep(100 * time.Millisecond)
+
+			select {
+			case name, ok := <-kvNames.Name():
+				if ok {
+					t.Fatalf("Expected no more names after the context is done; got %q", name)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Timeout waiting for the names list to be closed")
+			}
+			if !errors.Is(kvNames.Error(), context.Canceled) {
+				t.Fatalf("Expected error: %v; got: %v", context.Canceled, kvNames.Error())
+			}
+		})
+
+		t.Run("statuses", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			kvs := js.KeyValueStores(ctx)
+			// Read one status, then stop reading and cancel the context.
+			<-kvs.Status()
+			cancel()
+			time.Sleep(100 * time.Millisecond)
+
+			select {
+			case status, ok := <-kvs.Status():
+				if ok {
+					t.Fatalf("Expected no more statuses after the context is done; got %q", status.Bucket())
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Timeout waiting for the status list to be closed")
+			}
+			if !errors.Is(kvs.Error(), context.Canceled) {
+				t.Fatalf("Expected error: %v; got: %v", context.Canceled, kvs.Error())
+			}
+		})
+	})
+}
+
 func TestKeyValueMirrorCrossDomains(t *testing.T) {
 	keyExists := func(t *testing.T, kv jetstream.KeyValue, key string, expected string) jetstream.KeyValueEntry {
 		var e jetstream.KeyValueEntry

@@ -1554,7 +1554,12 @@ func (js *jetStream) ObjectStoreNames(ctx context.Context) ObjectStoreNamesListe
 				if !strings.HasPrefix(name, "OBJ_") {
 					continue
 				}
-				res.obsNames <- strings.TrimPrefix(name, "OBJ_")
+				select {
+				case res.obsNames <- strings.TrimPrefix(name, "OBJ_"):
+				case <-ctx.Done():
+					res.err = ctx.Err()
+					return
+				}
 			}
 			if errors.Is(err, ErrEndOfData) {
 				return
@@ -1586,9 +1591,14 @@ func (js *jetStream) ObjectStores(ctx context.Context) ObjectStoresLister {
 				if !strings.HasPrefix(info.Config.Name, "OBJ_") {
 					continue
 				}
-				res.obs <- &ObjectBucketStatus{
+				select {
+				case res.obs <- &ObjectBucketStatus{
 					nfo:    info,
 					bucket: strings.TrimPrefix(info.Config.Name, "OBJ_"),
+				}:
+				case <-ctx.Done():
+					res.err = ctx.Err()
+					return
 				}
 			}
 			if errors.Is(err, ErrEndOfData) {

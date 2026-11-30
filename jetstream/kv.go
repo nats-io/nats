@@ -770,7 +770,12 @@ func (js *jetStream) KeyValueStoreNames(ctx context.Context) KeyValueNamesLister
 				if !strings.HasPrefix(name, kvBucketNamePre) {
 					continue
 				}
-				res.kvNames <- strings.TrimPrefix(name, kvBucketNamePre)
+				select {
+				case res.kvNames <- strings.TrimPrefix(name, kvBucketNamePre):
+				case <-ctx.Done():
+					res.err = ctx.Err()
+					return
+				}
 			}
 			if errors.Is(err, ErrEndOfData) {
 				return
@@ -801,7 +806,12 @@ func (js *jetStream) KeyValueStores(ctx context.Context) KeyValueLister {
 				if !strings.HasPrefix(info.Config.Name, kvBucketNamePre) {
 					continue
 				}
-				res.kvs <- &KeyValueBucketStatus{info: info, bucket: strings.TrimPrefix(info.Config.Name, kvBucketNamePre)}
+				select {
+				case res.kvs <- &KeyValueBucketStatus{info: info, bucket: strings.TrimPrefix(info.Config.Name, kvBucketNamePre)}:
+				case <-ctx.Done():
+					res.err = ctx.Err()
+					return
+				}
 			}
 			if errors.Is(err, ErrEndOfData) {
 				return
