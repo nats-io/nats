@@ -1150,11 +1150,15 @@ func TestListKeysFiltered(t *testing.T) {
 			}
 		}
 
+		// The caller's filters must not be modified.
+		if filters[0] != "apple" {
+			t.Fatalf("Expected filters to be unchanged, got %q", filters)
+		}
+
 		// delete apple so we can ensure we do not see it later after another filtered search
 		err = kv.Delete(ctx, "apple")
 		expectOk(t, err)
 
-		filters = []string{"apple"}
 		keyLister, err = kv.ListKeysFiltered(ctx, filters...)
 		expectOk(t, err)
 

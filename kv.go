@@ -1089,6 +1089,8 @@ func (kv *kvs) WatchFiltered(keys []string, opts ...WatchOpt) (KeyWatcher, error
 		}
 	}
 
+	// Prefix a copy so the caller's slice is left untouched.
+	keys = slices.Clone(keys)
 	// Could be a pattern so don't check for validity as we normally do.
 	for i, key := range keys {
 		var b strings.Builder
