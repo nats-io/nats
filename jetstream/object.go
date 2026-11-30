@@ -1028,6 +1028,10 @@ func (obs *obs) AddLink(ctx context.Context, name string, obj *ObjectInfo) (*Obj
 	} else if err != ErrObjectNotFound {
 		return nil, err
 	}
+	// A stale info of the deleted object would make the link point at itself.
+	if obj.Bucket == obs.name && obj.Name == name {
+		return nil, ErrNoLinkToDeleted
+	}
 
 	// create the meta for the link
 	meta := &ObjectMeta{

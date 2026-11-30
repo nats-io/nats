@@ -892,6 +892,13 @@ func TestObjectLinksOverDeletedObject(t *testing.T) {
 		expectOk(t, err)
 		infoC, err := root.PutString("C", "CCC")
 		expectOk(t, err)
+		infoD, err := root.PutString("D", "DDD")
+		expectOk(t, err)
+
+		// The stale info of a deleted object cannot make a link to itself.
+		expectOk(t, root.Delete("D"))
+		_, err = root.AddLink("D", infoD)
+		expectErr(t, err, nats.ErrNoLinkToDeleted)
 
 		// The name of a deleted object can be reused for a link.
 		expectOk(t, root.Delete("A"))
