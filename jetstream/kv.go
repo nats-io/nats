@@ -1510,8 +1510,11 @@ func (kl *keyLister) Keys() <-chan string {
 }
 
 func (kl *keyLister) Stop() error {
+	// Stop the watcher before waking the forwarding goroutine, so its deferred
+	// watcher.Stop() can't race this one to delete the consumer.
+	err := kl.watcher.Stop()
 	kl.stopOnce.Do(func() { close(kl.stop) })
-	return kl.watcher.Stop()
+	return err
 }
 
 // History will return all historical values for the key.
