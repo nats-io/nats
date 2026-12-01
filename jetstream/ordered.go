@@ -85,7 +85,7 @@ func (c *orderedConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt
 	c.Lock()
 	defer c.Unlock()
 	if (c.consumerType == consumerTypeNotSet || c.consumerType == consumerTypeConsume) && c.currentConsumer == nil {
-		err := c.reset()
+		err := c.resetLocked()
 		if err != nil {
 			return nil, err
 		}
@@ -195,13 +195,18 @@ func (c *orderedConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt
 					if errors.Is(err, errOrderedConsumerClosed) {
 						continue
 					}
-					c.errHandler(c.serial)(c.currentSub, err)
+					c.Lock()
+					serial := c.serial
+					currentSub := c.currentSub
+					c.Unlock()
+					c.errHandler(serial)(currentSub, err)
 				}
 				c.Lock()
 				serial := c.serial
 				consumeOpts := innerOpts()
+				currentConsumer := c.currentConsumer
 				c.Unlock()
-				if cc, err := c.currentConsumer.Consume(internalHandler(serial), consumeOpts...); err != nil {
+				if cc, err := currentConsumer.Consume(internalHandler(serial), consumeOpts...); err != nil {
 					c.errHandler(serial)(cc, err)
 				} else {
 					c.Lock()
@@ -209,12 +214,11 @@ func (c *orderedConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt
 					c.Unlock()
 				}
 			case <-sub.done:
-				s := sub.consumer.currentSub
-				if s != nil {
-					sub.consumer.Lock()
+				sub.consumer.Lock()
+				if s := sub.consumer.currentSub; s != nil {
 					s.Stop()
-					sub.consumer.Unlock()
 				}
+				sub.consumer.Unlock()
 				return
 			}
 		}
@@ -225,17 +229,20 @@ func (c *orderedConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt
 func (c *orderedConsumer) errHandler(serial int) func(cc ConsumeContext, err error) {
 	return func(cc ConsumeContext, err error) {
 		c.Lock()
+		userErrHandler := c.userErrHandler
+		c.Unlock()
 
-		if c.userErrHandler != nil && !errors.Is(err, errOrderedSequenceMismatch) && !errors.Is(err, errConnected) {
-			c.userErrHandler(cc, err)
+		if userErrHandler != nil && !errors.Is(err, errOrderedSequenceMismatch) && !errors.Is(err, errConnected) {
+			userErrHandler(cc, err)
 		}
+
+		c.Lock()
 		if errors.Is(err, ErrConnectionClosed) {
-			if c.subscription != nil {
-				c.Unlock()
-				c.subscription.Stop()
-				return
-			}
+			sub := c.subscription
 			c.Unlock()
+			if sub != nil {
+				sub.Stop()
+			}
 			return
 		}
 
@@ -260,8 +267,10 @@ func (c *orderedConsumer) errHandler(serial int) func(cc ConsumeContext, err err
 //
 // See [Consumer.Messages] for more details.
 func (c *orderedConsumer) Messages(opts ...PullMessagesOpt) (MessagesContext, error) {
+	c.Lock()
+	defer c.Unlock()
 	if (c.consumerType == consumerTypeNotSet || c.consumerType == consumerTypeConsume) && c.currentConsumer == nil {
-		err := c.reset()
+		err := c.resetLocked()
 		if err != nil {
 			return nil, err
 		}
@@ -302,7 +311,10 @@ func (c *orderedConsumer) Messages(opts ...PullMessagesOpt) (MessagesContext, er
 
 func (s *orderedSubscription) Next(opts ...NextOpt) (Msg, error) {
 	for {
-		msg, err := s.consumer.currentSub.Next(opts...)
+		s.consumer.Lock()
+		currentSub := s.consumer.currentSub
+		s.consumer.Unlock()
+		msg, err := currentSub.Next(opts...)
 		if err != nil {
 			// Check for errors which should be returned directly
 			// without resetting the consumer
@@ -330,11 +342,14 @@ func (s *orderedSubscription) Next(opts ...NextOpt) (Msg, error) {
 			return nil, err
 		}
 		serial := serialNumberFromConsumer(tokens[parser.AckConsumerTokenPos])
+		s.consumer.Lock()
 		if serial != s.consumer.serial {
+			s.consumer.Unlock()
 			continue
 		}
 		dseq := parser.ParseNum(tokens[parser.AckConsumerSeqTokenPos])
 		if dseq != s.consumer.cursor.deliverSeq+1 {
+			s.consumer.Unlock()
 			if err := s.resetMessages(); err != nil {
 				return nil, err
 			}
@@ -343,6 +358,7 @@ func (s *orderedSubscription) Next(opts ...NextOpt) (Msg, error) {
 		s.consumer.cursor.deliverSeq = dseq
 		s.consumer.cursor.streamSeq = parser.ParseNum(tokens[parser.AckStreamSeqTokenPos])
 		s.consumer.deliveredMessages++
+		s.consumer.Unlock()
 		return msg, nil
 	}
 }
@@ -354,21 +370,27 @@ func (s *orderedSubscription) Next(opts ...NextOpt) (Msg, error) {
 func (s *orderedSubscription) resetMessages() error {
 	c := s.consumer
 	opts := s.opts
+	c.Lock()
 	if c.stopAfter > 0 {
 		remaining := c.stopAfter - c.deliveredMessages
 		if remaining <= 0 {
+			c.Unlock()
 			s.Stop()
 			return ErrMsgIteratorClosed
 		}
 		opts = append(slices.Clip(opts), StopAfter(remaining))
 	}
+	c.Unlock()
 	if err := c.reset(); err != nil {
 		if errors.Is(err, errOrderedConsumerClosed) {
 			return ErrMsgIteratorClosed
 		}
 		return err
 	}
-	cc, err := c.currentConsumer.Messages(opts...)
+	c.Lock()
+	currentConsumer := c.currentConsumer
+	c.Unlock()
+	cc, err := currentConsumer.Messages(opts...)
 	if err != nil {
 		return err
 	}
@@ -550,6 +572,10 @@ func serialNumberFromConsumer(name string) int {
 func (c *orderedConsumer) reset() error {
 	c.Lock()
 	defer c.Unlock()
+	return c.resetLocked()
+}
+
+func (c *orderedConsumer) resetLocked() error {
 	defer c.resetInProgress.Store(0)
 	if c.currentConsumer != nil {
 		c.currentConsumer.Lock()
@@ -570,17 +596,20 @@ func (c *orderedConsumer) reset() error {
 
 	var err error
 	var cons Consumer
+	var cancelCh <-chan struct{}
+	if c.subscription != nil {
+		cancelCh = c.subscription.done
+	}
 
 	backoffOpts := backoffOpts{
 		attempts:        c.cfg.MaxResetAttempts,
 		initialInterval: time.Second,
 		factor:          2,
 		maxInterval:     10 * time.Second,
-		cancel:          c.subscription.done,
+		cancel:          cancelCh,
 	}
 	err = retryWithBackoff(func(attempt int) (bool, error) {
-		isClosed := c.subscription.closed.Load() == 1
-		if isClosed {
+		if c.subscription != nil && c.subscription.closed.Load() == 1 {
 			return false, errOrderedConsumerClosed
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
