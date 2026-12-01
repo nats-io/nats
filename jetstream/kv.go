@@ -760,6 +760,10 @@ func (js *jetStream) KeyValueStoreNames(ctx context.Context) KeyValueNamesLister
 	}
 	go func() {
 		defer close(res.kvNames)
+		ctx, cancel := js.wrapContextWithoutDeadline(ctx)
+		if cancel != nil {
+			defer cancel()
+		}
 		for {
 			page, err := l.streamNames(ctx, streamsReq)
 			if err != nil && !errors.Is(err, ErrEndOfData) {
@@ -796,6 +800,10 @@ func (js *jetStream) KeyValueStores(ctx context.Context) KeyValueLister {
 	}
 	go func() {
 		defer close(res.kvs)
+		ctx, cancel := js.wrapContextWithoutDeadline(ctx)
+		if cancel != nil {
+			defer cancel()
+		}
 		for {
 			page, err := l.streamInfos(ctx, streamsReq)
 			if err != nil && !errors.Is(err, ErrEndOfData) {

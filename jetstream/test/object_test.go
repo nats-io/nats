@@ -1119,7 +1119,7 @@ func TestListObjectStores(t *testing.T) {
 }
 
 func TestListObjectStoresStopsWhenContextDone(t *testing.T) {
-	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
 		for i := 0; i < 3; i++ {
 			_, err := js.CreateObjectStore(context.Background(), jetstream.ObjectStoreConfig{Bucket: fmt.Sprintf("OBJS_%d", i)})
 			expectOk(t, err)
@@ -1166,6 +1166,48 @@ func TestListObjectStoresStopsWhenContextDone(t *testing.T) {
 			}
 			if !errors.Is(objStores.Error(), context.Canceled) {
 				t.Fatalf("Expected error: %v; got: %v", context.Canceled, objStores.Error())
+			}
+		})
+
+		t.Run("names without a deadline", func(t *testing.T) {
+			js, err := jetstream.New(nc, jetstream.WithDefaultTimeout(200*time.Millisecond))
+			expectOk(t, err)
+			list := js.ObjectStoreNames(context.Background())
+			// Read one entry, then stop reading. The default timeout must end the lister.
+			<-list.Name()
+			time.Sleep(500 * time.Millisecond)
+
+			select {
+			case _, ok := <-list.Name():
+				if ok {
+					t.Fatal("Expected no more entries after the default timeout")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Timeout waiting for the list to be closed")
+			}
+			if !errors.Is(list.Error(), context.DeadlineExceeded) {
+				t.Fatalf("Expected error: %v; got: %v", context.DeadlineExceeded, list.Error())
+			}
+		})
+
+		t.Run("statuses without a deadline", func(t *testing.T) {
+			js, err := jetstream.New(nc, jetstream.WithDefaultTimeout(200*time.Millisecond))
+			expectOk(t, err)
+			list := js.ObjectStores(context.Background())
+			// Read one entry, then stop reading. The default timeout must end the lister.
+			<-list.Status()
+			time.Sleep(500 * time.Millisecond)
+
+			select {
+			case _, ok := <-list.Status():
+				if ok {
+					t.Fatal("Expected no more entries after the default timeout")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Timeout waiting for the list to be closed")
+			}
+			if !errors.Is(list.Error(), context.DeadlineExceeded) {
+				t.Fatalf("Expected error: %v; got: %v", context.DeadlineExceeded, list.Error())
 			}
 		})
 	})

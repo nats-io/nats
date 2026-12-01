@@ -1544,6 +1544,10 @@ func (js *jetStream) ObjectStoreNames(ctx context.Context) ObjectStoreNamesListe
 
 	go func() {
 		defer close(res.obsNames)
+		ctx, cancel := js.wrapContextWithoutDeadline(ctx)
+		if cancel != nil {
+			defer cancel()
+		}
 		for {
 			page, err := l.streamNames(ctx, streamsReq)
 			if err != nil && !errors.Is(err, ErrEndOfData) {
@@ -1581,6 +1585,10 @@ func (js *jetStream) ObjectStores(ctx context.Context) ObjectStoresLister {
 	}
 	go func() {
 		defer close(res.obs)
+		ctx, cancel := js.wrapContextWithoutDeadline(ctx)
+		if cancel != nil {
+			defer cancel()
+		}
 		for {
 			page, err := l.streamInfos(ctx, streamsReq)
 			if err != nil && !errors.Is(err, ErrEndOfData) {
