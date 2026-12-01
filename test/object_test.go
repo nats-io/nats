@@ -1346,3 +1346,61 @@ func TestObjectStoreMirror(t *testing.T) {
 		}
 	})
 }
+
+// TestObjectCloseUnblocksRead is a regression test for
+// https://github.com/nats-io/nats.go/issues/2273: objResult.Read used to
+// hold o.Lock() across the blocking net.Conn.Read, so a concurrent
+// objResult.Close() deadlocked on the same mutex instead of canceling
+// the read. Purging the object's chunks leaves Get with nothing to
+// deliver, so Read blocks waiting for chunk data that never arrives;
+// Close must then return promptly and the blocked Read must fail.
+func TestObjectCloseUnblocksRead(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		js, err := nc.JetStream(nats.MaxWait(10 * time.Second))
+		expectOk(t, err)
+
+		obs, err := js.CreateObjectStore(&nats.ObjectStoreConfig{Bucket: "OBJS"})
+		expectOk(t, err)
+
+		_, err = obs.PutString("A", "abc")
+		expectOk(t, err)
+
+		// Purge the object's chunks, so Get has nothing to deliver and
+		// Read blocks waiting for chunk data that will never arrive.
+		expectOk(t, js.PurgeStream("OBJ_OBJS", &nats.StreamPurgeRequest{Subject: "$O.OBJS.C.>"}))
+
+		res, err := obs.Get("A")
+		expectOk(t, err)
+		expectOk(t, res.Error())
+
+		readDone := make(chan error, 1)
+		go func() {
+			_, err := res.Read(make([]byte, 64))
+			readDone <- err
+		}()
+		// Give Read a chance to block inside the underlying conn read.
+		time.Sleep(200 * time.Millisecond)
+
+		start := time.Now()
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- res.Close() }()
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Close() returned error: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("Close() blocked for %v while Read() was in progress", time.Since(start))
+		}
+		t.Logf("Close() returned after %v", time.Since(start))
+
+		select {
+		case err := <-readDone:
+			if err == nil {
+				t.Fatal("expected Read() to fail after Close(), got nil error")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Read() did not return after Close()")
+		}
+	})
+}
