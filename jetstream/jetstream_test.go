@@ -977,3 +977,99 @@ func TestSerialNumberFromConsumer(t *testing.T) {
 		}
 	})
 }
+
+func TestOrderedConsumerErrHandlerDoesNotDeadlock(t *testing.T) {
+	oc := &orderedConsumer{
+		doReset: make(chan struct{}, 1),
+		cfg:     &OrderedConsumerConfig{},
+	}
+	sub := &orderedSubscription{
+		consumer: oc,
+		done:     make(chan struct{}, 1),
+	}
+	oc.subscription = sub
+	var called bool
+	oc.userErrHandler = func(cc ConsumeContext, err error) {
+		called = true
+		_ = oc.CachedInfo()
+		cc.Stop()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		oc.errHandler(0)(sub, errors.New("boom"))
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("errHandler deadlocked invoking userErrHandler")
+	}
+	if !called {
+		t.Fatal("expected userErrHandler to be called")
+	}
+	if sub.closed.Load() != 1 {
+		t.Fatal("expected subscription to be stopped by userErrHandler")
+	}
+}
+
+func TestOrderedConsumerConsumeResetDoesNotDeadlock(t *testing.T) {
+	oc := &orderedConsumer{
+		js:      &jetStream{},
+		doReset: make(chan struct{}, 1),
+		cfg:     &OrderedConsumerConfig{MaxResetAttempts: 1},
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := oc.Consume(func(Msg) {})
+		errCh <- err
+	}()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, ErrStreamNameRequired) {
+			t.Fatalf("expected ErrStreamNameRequired from Consume reset, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Consume deadlocked when resetting with nil currentConsumer")
+	}
+}
+
+func TestOrderedSubscriptionNextConcurrentWithStop(t *testing.T) {
+	ps := &pullSubscription{
+		consumer:    &pullConsumer{js: &jetStream{conn: &nats.Conn{}}},
+		msgs:        make(chan *nats.Msg, 1),
+		done:        make(chan struct{}),
+		consumeOpts: &consumeOpts{},
+	}
+	ps.fetchInProgress.Store(1)
+	ps.msgs <- &nats.Msg{
+		Subject: "foo",
+		Reply:   "$JS.ACK.test.prefix_1.1.1.1.0.0",
+		Data:    []byte("x"),
+	}
+	oc := &orderedConsumer{
+		serial:     1,
+		currentSub: ps,
+		doReset:    make(chan struct{}, 1),
+		cfg:        &OrderedConsumerConfig{},
+	}
+	sub := &orderedSubscription{
+		consumer: oc,
+		done:     make(chan struct{}, 1),
+	}
+	oc.subscription = sub
+
+	done := make(chan struct{})
+	go func() {
+		_, _ = sub.Next()
+		close(done)
+	}()
+	oc.Lock()
+	oc.currentSub = ps
+	oc.Unlock()
+	sub.Stop()
+	<-done
+}
