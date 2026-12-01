@@ -1159,6 +1159,101 @@ func TestListObjectStores(t *testing.T) {
 	}
 }
 
+func TestListObjectStoresStopsWhenContextDone(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+		for i := 0; i < 3; i++ {
+			_, err := js.CreateObjectStore(context.Background(), jetstream.ObjectStoreConfig{Bucket: fmt.Sprintf("OBJS_%d", i)})
+			expectOk(t, err)
+		}
+
+		t.Run("names", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			objNames := js.ObjectStoreNames(ctx)
+			// Read one name, then stop reading and cancel the context.
+			<-objNames.Name()
+			cancel()
+			time.Sleep(100 * time.Millisecond)
+
+			select {
+			case name, ok := <-objNames.Name():
+				if ok {
+					t.Fatalf("Expected no more names after the context is done; got %q", name)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Timeout waiting for the names list to be closed")
+			}
+			if !errors.Is(objNames.Error(), context.Canceled) {
+				t.Fatalf("Expected error: %v; got: %v", context.Canceled, objNames.Error())
+			}
+		})
+
+		t.Run("statuses", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			objStores := js.ObjectStores(ctx)
+			// Read one status, then stop reading and cancel the context.
+			<-objStores.Status()
+			cancel()
+			time.Sleep(100 * time.Millisecond)
+
+			select {
+			case status, ok := <-objStores.Status():
+				if ok {
+					t.Fatalf("Expected no more statuses after the context is done; got %q", status.Bucket())
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Timeout waiting for the status list to be closed")
+			}
+			if !errors.Is(objStores.Error(), context.Canceled) {
+				t.Fatalf("Expected error: %v; got: %v", context.Canceled, objStores.Error())
+			}
+		})
+
+		t.Run("names without a deadline", func(t *testing.T) {
+			js, err := jetstream.New(nc, jetstream.WithDefaultTimeout(200*time.Millisecond))
+			expectOk(t, err)
+			list := js.ObjectStoreNames(context.Background())
+			// Read one entry, then stop reading. The default timeout must end the lister.
+			<-list.Name()
+			time.Sleep(500 * time.Millisecond)
+
+			select {
+			case _, ok := <-list.Name():
+				if ok {
+					t.Fatal("Expected no more entries after the default timeout")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Timeout waiting for the list to be closed")
+			}
+			if !errors.Is(list.Error(), context.DeadlineExceeded) {
+				t.Fatalf("Expected error: %v; got: %v", context.DeadlineExceeded, list.Error())
+			}
+		})
+
+		t.Run("statuses without a deadline", func(t *testing.T) {
+			js, err := jetstream.New(nc, jetstream.WithDefaultTimeout(200*time.Millisecond))
+			expectOk(t, err)
+			list := js.ObjectStores(context.Background())
+			// Read one entry, then stop reading. The default timeout must end the lister.
+			<-list.Status()
+			time.Sleep(500 * time.Millisecond)
+
+			select {
+			case _, ok := <-list.Status():
+				if ok {
+					t.Fatal("Expected no more entries after the default timeout")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Timeout waiting for the list to be closed")
+			}
+			if !errors.Is(list.Error(), context.DeadlineExceeded) {
+				t.Fatalf("Expected error: %v; got: %v", context.DeadlineExceeded, list.Error())
+			}
+		})
+	})
+}
+
 func TestGetObjectDigestValue(t *testing.T) {
 	tests := []struct {
 		inputFile string
