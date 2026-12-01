@@ -436,6 +436,13 @@ func TestKeyValueWatch(t *testing.T) {
 
 			_, err = kv.Watch("foo..bar")
 			expectErr(t, err, nats.ErrInvalidKey)
+
+			// wildcards that are part of a token would only match literally
+			_, err = kv.Watch("foo*")
+			expectErr(t, err, nats.ErrInvalidKey)
+
+			_, err = kv.Watch("foo>")
+			expectErr(t, err, nats.ErrInvalidKey)
 		})
 	})
 
