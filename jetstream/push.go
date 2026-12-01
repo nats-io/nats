@@ -95,12 +95,9 @@ func (p *pushConsumer) Consume(handler MessageHandler, opts ...PushConsumeOpt) (
 			handler(jsMsg)
 			return
 		}
-		if err, terminate := sub.handleStatusMsg(msg, status, descr); err != nil {
+		if err := sub.handleStatusMsg(msg, status, descr); err != nil {
 			if sub.consumeOpts.ErrHandler != nil {
 				sub.consumeOpts.ErrHandler(sub, err)
-			}
-			if terminate {
-				sub.Stop()
 			}
 		}
 	}
@@ -179,28 +176,20 @@ func (p *pushConsumer) Consume(handler MessageHandler, opts ...PushConsumeOpt) (
 
 }
 
-func (s *pushSubscription) handleStatusMsg(msg *nats.Msg, status, description string) (error, bool) {
-	switch status {
-	case statusControlMsg:
-		switch strings.ToLower(description) {
-		case idleHeartbeatDescr:
-			return nil, false
-		case fcRequestDescr:
-			if err := msg.Respond(nil); err != nil {
-				return err, false
-			}
-			return nil, false
-		}
-	case statusConflict:
-		lowerDescr := strings.ToLower(description)
-		if strings.Contains(lowerDescr, consumerDeleted) {
-			return ErrConsumerDeleted, true
-		}
-		if strings.Contains(lowerDescr, leadershipChange) {
-			return ErrConsumerLeadershipChanged, false
-		}
+func (s *pushSubscription) handleStatusMsg(msg *nats.Msg, status, description string) error {
+	if status != statusControlMsg {
+		return nil
 	}
-	return nil, false
+	switch strings.ToLower(description) {
+	case idleHeartbeatDescr:
+		return nil
+	case fcRequestDescr:
+		if err := msg.Respond(nil); err != nil {
+			return err
+		}
+		return nil
+	}
+	return nil
 }
 
 // Stop unsubscribes from the stream and cancels subscription.
