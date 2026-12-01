@@ -962,7 +962,11 @@ func (obs *obs) GetInfo(name string, opts ...GetObjectInfoOpt) (*ObjectInfo, err
 	metaSubj := fmt.Sprintf(objMetaPreTmpl, obs.name, encodeName(name)) // used as data in a JS API call
 	stream := fmt.Sprintf(objNameTmpl, obs.name)
 
-	m, err := obs.js.GetLastMsg(stream, metaSubj)
+	var jsOpts []JSOpt
+	if o.ctx != nil {
+		jsOpts = append(jsOpts, Context(o.ctx))
+	}
+	m, err := obs.js.GetLastMsg(stream, metaSubj, jsOpts...)
 	if err != nil {
 		if errors.Is(err, ErrMsgNotFound) {
 			err = ErrObjectNotFound

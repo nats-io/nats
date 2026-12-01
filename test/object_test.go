@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -1286,6 +1287,26 @@ func TestObjectStoreGetObjectContextTimeout(t *testing.T) {
 		_, err = r.Read(res)
 		expectErr(t, err, nats.ErrTimeout)
 		r.Close()
+	})
+}
+
+func TestObjectStoreGetInfoContext(t *testing.T) {
+	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
+		js, err := nc.JetStream()
+		expectOk(t, err)
+
+		obs, err := js.CreateObjectStore(&nats.ObjectStoreConfig{Bucket: "OBJS"})
+		expectOk(t, err)
+
+		_, err = obs.PutString("blob", "hello")
+		expectOk(t, err)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		if _, err := obs.GetInfo("blob", nats.Context(ctx)); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Expected context.Canceled from GetInfo, got %v", err)
+		}
 	})
 }
 
