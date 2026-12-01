@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1220,6 +1221,106 @@ func TestObjectStoreGetObjectContextTimeout(t *testing.T) {
 		_, err = r.Read(res)
 		expectErr(t, err, nats.ErrTimeout)
 		r.Close()
+	})
+}
+
+// cancelTrackingCtx counts child cancel contexts attached to it and how many
+// of them were released. Value must not expose a stdlib cancelCtx, otherwise
+// the stdlib bypasses AfterFunc.
+type cancelTrackingCtx struct {
+	done       chan struct{}
+	registered atomic.Int32
+	stopped    atomic.Int32
+}
+
+func newCancelTrackingCtx() *cancelTrackingCtx {
+	return &cancelTrackingCtx{done: make(chan struct{})}
+}
+
+func (c *cancelTrackingCtx) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (c *cancelTrackingCtx) Done() <-chan struct{}       { return c.done }
+func (c *cancelTrackingCtx) Err() error                  { return nil }
+func (c *cancelTrackingCtx) Value(any) any               { return nil }
+
+func (c *cancelTrackingCtx) AfterFunc(func()) func() bool {
+	c.registered.Add(1)
+	return func() bool {
+		c.stopped.Add(1)
+		return true
+	}
+}
+
+func (c *cancelTrackingCtx) expectReleased(t *testing.T) {
+	t.Helper()
+	registered, stopped := c.registered.Load(), c.stopped.Load()
+	if registered != 1 || stopped != 1 {
+		t.Fatalf("Expected default timeout to be created and released once; registered: %d, released: %d", registered, stopped)
+	}
+}
+
+func TestObjectStoreGetReleasesDefaultTimeout(t *testing.T) {
+	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+		ctx := newTesterCtx(t, 10*time.Second)
+
+		targetBucket, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "TARGET"})
+		expectOk(t, err)
+		linkBucket, err := js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "LINKS"})
+		expectOk(t, err)
+
+		const targetContents = "target contents"
+		target, err := targetBucket.PutString(ctx, "target", targetContents)
+		expectOk(t, err)
+		_, err = targetBucket.AddLink(ctx, "same-bucket-link", target)
+		expectOk(t, err)
+		_, err = linkBucket.AddLink(ctx, "cross-bucket-link", target)
+		expectOk(t, err)
+
+		deletedTarget, err := targetBucket.PutString(ctx, "deleted-target", "deleted contents")
+		expectOk(t, err)
+		_, err = targetBucket.AddLink(ctx, "link-to-deleted", deletedTarget)
+		expectOk(t, err)
+		expectOk(t, targetBucket.Delete(ctx, "deleted-target"))
+
+		errTests := []struct {
+			name   string
+			obs    jetstream.ObjectStore
+			object string
+		}{
+			{name: "missing object", obs: targetBucket, object: "missing"},
+			{name: "link to deleted object", obs: targetBucket, object: "link-to-deleted"},
+		}
+		for _, test := range errTests {
+			t.Run(test.name, func(t *testing.T) {
+				trk := newCancelTrackingCtx()
+				_, err := test.obs.Get(trk, test.object)
+				expectErr(t, err, jetstream.ErrObjectNotFound)
+				trk.expectReleased(t)
+			})
+		}
+
+		okTests := []struct {
+			name   string
+			obs    jetstream.ObjectStore
+			object string
+		}{
+			{name: "plain object", obs: targetBucket, object: "target"},
+			{name: "same bucket link", obs: targetBucket, object: "same-bucket-link"},
+			{name: "cross bucket link", obs: linkBucket, object: "cross-bucket-link"},
+		}
+		for _, test := range okTests {
+			t.Run(test.name, func(t *testing.T) {
+				trk := newCancelTrackingCtx()
+				result, err := test.obs.Get(trk, test.object)
+				expectOk(t, err)
+				data, err := io.ReadAll(result)
+				expectOk(t, err)
+				if string(data) != targetContents {
+					t.Fatalf("Expected %q, got %q", targetContents, data)
+				}
+				expectOk(t, result.Close())
+				trk.expectReleased(t)
+			})
+		}
 	})
 }
 
