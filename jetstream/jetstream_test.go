@@ -902,6 +902,13 @@ func TestKV_searchKeyValid(t *testing.T) {
 		{key: ".", ok: false},
 		{key: ".foo", ok: false},
 		{key: "foo.", ok: false},
+		{key: "*.>", ok: true},
+		{key: "foo*", ok: false},
+		{key: "*foo", ok: false},
+		{key: "foo.b*r", ok: false},
+		{key: "**", ok: false},
+		{key: "foo>", ok: false},
+		{key: "foo.>>", ok: false},
 	}
 
 	for _, test := range tests {

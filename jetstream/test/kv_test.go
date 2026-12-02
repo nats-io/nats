@@ -586,6 +586,16 @@ func TestKeyValueWatch(t *testing.T) {
 			_, err = kv.Watch(ctx, "a..b.c")
 			expectErr(t, err, jetstream.ErrInvalidKey)
 
+			// wildcards that are part of a token would only match literally
+			_, err = kv.Watch(ctx, "foo*")
+			expectErr(t, err, jetstream.ErrInvalidKey)
+
+			_, err = kv.Watch(ctx, "foo>")
+			expectErr(t, err, jetstream.ErrInvalidKey)
+
+			_, err = kv.ListKeysFiltered(ctx, "foo.b*")
+			expectErr(t, err, jetstream.ErrInvalidKey)
+
 			// conflicting options
 			_, err = kv.Watch(ctx, "foo", jetstream.IncludeHistory(), jetstream.UpdatesOnly())
 			expectErr(t, err, jetstream.ErrInvalidOption)

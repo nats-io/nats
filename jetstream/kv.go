@@ -941,7 +941,17 @@ func searchKeyValid(key string) bool {
 	if len(key) == 0 || key[0] == '.' || key[len(key)-1] == '.' || strings.Contains(key, "..") {
 		return false
 	}
-	return validSearchKeyRe.MatchString(key)
+	if !validSearchKeyRe.MatchString(key) {
+		return false
+	}
+	// Wildcards only work as whole tokens. In a token such as "foo*" or "foo>"
+	// they are literal characters, which keys can't contain, so nothing would match.
+	for _, token := range strings.Split(key, ".") {
+		if len(token) > 1 && strings.ContainsAny(token, "*>") {
+			return false
+		}
+	}
+	return true
 }
 
 func (kv *kvs) get(ctx context.Context, key string, revision uint64) (KeyValueEntry, error) {
