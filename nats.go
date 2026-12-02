@@ -4937,7 +4937,8 @@ func (nc *Conn) publish(subj, reply string, validateReply bool, hdr, data []byte
 	nc.mu.Lock()
 
 	// Check if headers attempted to be sent to server that does not support them.
-	if len(hdr) > 0 && !nc.info.Headers {
+	// Skip this check if we are not yet connected (RetryOnFailedConnect).
+	if !nc.initc && len(hdr) > 0 && !nc.info.Headers {
 		nc.mu.Unlock()
 		return ErrHeadersNotSupported
 	}
