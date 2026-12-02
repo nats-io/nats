@@ -977,3 +977,32 @@ func TestSerialNumberFromConsumer(t *testing.T) {
 		}
 	})
 }
+
+func TestPushSubscriptionHeartbeatTimerDoesNotBlockStop(t *testing.T) {
+	nc := &nats.Conn{}
+	sub := &pushSubscription{
+		errs:              make(chan error, 1),
+		conn:              nc,
+		done:              make(chan struct{}),
+		connStatusChanged: nc.StatusChanged(nats.CONNECTED, nats.RECONNECTING),
+		consumeOpts:       &pushConsumeOpts{},
+	}
+	sub.errs <- ErrNoHeartbeat
+	sub.hbMonitor = sub.scheduleHeartbeatCheck(10 * time.Millisecond)
+	time.Sleep(40 * time.Millisecond)
+
+	done := make(chan struct{})
+	go func() {
+		sub.Lock()
+		close(sub.done)
+		sub.release()
+		sub.Unlock()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("heartbeat timer callback deadlocked waiting on full errs channel while holding lock")
+	}
+}
