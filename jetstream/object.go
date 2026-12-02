@@ -1457,10 +1457,14 @@ func (obs *obs) Status(ctx context.Context) (ObjectStoreStatus, error) {
 
 // Read impl.
 func (o *objResult) Read(p []byte) (n int, err error) {
+	// Snapshot the state needed for the read under the lock, then
+	// perform the blocking read without holding the lock so that a
+	// concurrent Close() can cancel the context and close the
+	// connection to unblock this read instead of deadlocking on o.Lock().
 	o.Lock()
-	defer o.Unlock()
 	readDeadline := time.Now().Add(defaultAPITimeout)
-	if ctx := o.ctx; ctx != nil {
+	ctx := o.ctx
+	if ctx != nil {
 		if deadline, ok := ctx.Deadline(); ok {
 			readDeadline = deadline
 		}
@@ -1475,17 +1479,22 @@ func (o *objResult) Read(p []byte) (n int, err error) {
 		}
 	}
 	if o.err != nil {
-		return 0, o.err
+		err = o.err
+		o.Unlock()
+		return 0, err
 	}
 	if o.r == nil {
+		o.Unlock()
 		return 0, io.EOF
 	}
 
 	r := o.r.(net.Conn)
+	o.Unlock()
+
 	_ = r.SetReadDeadline(readDeadline)
 	n, err = r.Read(p)
 	if err, ok := err.(net.Error); ok && err.Timeout() {
-		if ctx := o.ctx; ctx != nil {
+		if ctx != nil {
 			select {
 			case <-ctx.Done():
 				if ctx.Err() == context.Canceled {
@@ -1500,6 +1509,8 @@ func (o *objResult) Read(p []byte) (n int, err error) {
 	}
 	if err == io.EOF {
 		// Make sure the digest matches.
+		o.Lock()
+		defer o.Unlock()
 		sha := o.digest.Sum(nil)
 		rsha, decodeErr := DecodeObjectDigest(o.info.Digest)
 		if decodeErr != nil {
