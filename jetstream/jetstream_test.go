@@ -486,7 +486,7 @@ func TestPullConsumer_checkPending(t *testing.T) {
 	tests := []struct {
 		name                string
 		givenSub            *pullSubscription
-		fetchInProgress     bool
+		requestQueued       bool
 		shouldSend          bool
 		expectedPullRequest *pullRequest
 		expectedPendingMsgs int
@@ -525,7 +525,7 @@ func TestPullConsumer_checkPending(t *testing.T) {
 			},
 		},
 		{
-			name:                "pending msgs below threshold but PR in progress",
+			name:                "pending msgs below threshold but pull request queued",
 			expectedPendingMsgs: 4,
 			givenSub: &pullSubscription{
 				pending: pendingMsgs{
@@ -536,8 +536,8 @@ func TestPullConsumer_checkPending(t *testing.T) {
 					MaxMessages:       10,
 				},
 			},
-			fetchInProgress: true,
-			shouldSend:      false,
+			requestQueued: true,
+			shouldSend:    false,
 		},
 		{
 			name:                "pending bytes below threshold, send pull request",
@@ -574,7 +574,7 @@ func TestPullConsumer_checkPending(t *testing.T) {
 			shouldSend: false,
 		},
 		{
-			name:                "pending bytes below threshold, fetch in progress, no pull request",
+			name:                "pending bytes below threshold, pull request queued, no pull request",
 			expectedPendingMsgs: 0,
 			givenSub: &pullSubscription{
 				pending: pendingMsgs{
@@ -585,8 +585,8 @@ func TestPullConsumer_checkPending(t *testing.T) {
 					MaxBytes:       1000,
 				},
 			},
-			fetchInProgress: true,
-			shouldSend:      false,
+			requestQueued: true,
+			shouldSend:    false,
 		},
 		{
 			name:                "StopAfter set, pending msgs below StopAfter, send pull request",
@@ -655,11 +655,23 @@ func TestPullConsumer_checkPending(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			if test.requestQueued {
+				// Room for a second request, so that a wrongly sent one
+				// fails the test instead of blocking it.
+				queue := make(chan *pullRequest, 2)
+				queue <- &pullRequest{}
+				test.givenSub.fetchNext = queue
+				test.givenSub.checkPending()
+				if got := test.givenSub.pending.msgCount; got != test.expectedPendingMsgs {
+					t.Errorf("pending message count: got %d, want %d", got, test.expectedPendingMsgs)
+				}
+				if len(queue) != 1 {
+					t.Fatal("Unexpected pull request")
+				}
+				return
+			}
 			prChan := make(chan *pullRequest, 1)
 			test.givenSub.fetchNext = prChan
-			if test.fetchInProgress {
-				test.givenSub.fetchInProgress.Store(1)
-			}
 			errs := make(chan error, 1)
 			ok := make(chan struct{}, 1)
 			go func() {
@@ -792,9 +804,9 @@ func TestPullSubscriptionDrainConcurrentWithNext(t *testing.T) {
 			msgs:        make(chan *nats.Msg, buffered),
 			done:        make(chan struct{}),
 			consumeOpts: &consumeOpts{},
+			// Nothing serves pull requests here, so none may become due.
+			pending: pendingMsgs{msgCount: buffered},
 		}
-		// Nothing serves pull requests here.
-		sub.fetchInProgress.Store(1)
 		for range buffered {
 			sub.msgs <- &nats.Msg{Subject: "foo", Data: []byte("x")}
 		}

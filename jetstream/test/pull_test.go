@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"runtime"
 	"slices"
 	"strings"
@@ -4547,4 +4548,113 @@ func TestPullConsumerResourceCheckTrigger(t *testing.T) {
 			t.Fatalf("Consume did not stop")
 		}
 	})
+}
+
+// pullHoldDialer blocks the write of the nth pull request once the request
+// has been sent to the server.
+type pullHoldDialer struct {
+	nth     int32
+	pulls   atomic.Int32
+	held    chan struct{}
+	release chan struct{}
+}
+
+func (d *pullHoldDialer) Dial(network, address string) (net.Conn, error) {
+	conn, err := net.DialTimeout(network, address, 2*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	return &pullHoldConn{Conn: conn, dialer: d}, nil
+}
+
+type pullHoldConn struct {
+	net.Conn
+	dialer *pullHoldDialer
+}
+
+func (c *pullHoldConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	if bytes.Contains(b, []byte("$JS.API.CONSUMER.MSG.NEXT.")) && c.dialer.pulls.Add(1) == c.dialer.nth {
+		close(c.dialer.held)
+		<-c.dialer.release
+	}
+	return n, err
+}
+
+func TestPullConsumerBatchHandledBeforePullRequestReturns(t *testing.T) {
+	const msgs = 20
+	for _, mode := range []string{"Consume", "Messages"} {
+		t.Run(mode, func(t *testing.T) {
+			withJSServerInstance(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream, inst *testservice.Instance) {
+				ctx := newTesterCtx(t, 10*time.Second)
+				if _, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO"}}); err != nil {
+					t.Fatal(err)
+				}
+				for range msgs {
+					if _, err := js.Publish(ctx, "FOO", []byte("msg")); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				// With a batch of 4, the second pull request asks for 3 more
+				// messages after the third one was handled.
+				d := &pullHoldDialer{nth: 2, held: make(chan struct{}), release: make(chan struct{})}
+				// A write buffer this small makes every publish write to the
+				// connection before it returns.
+				nc := dialInstance(t, inst, nats.SetCustomDialer(d), nats.WriteBufferSize(1))
+				release := sync.OnceFunc(func() { close(d.release) })
+				t.Cleanup(release)
+				c, err := newJetStream(t, nc).CreateOrUpdateConsumer(ctx, "foo", jetstream.ConsumerConfig{AckPolicy: jetstream.AckNonePolicy})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				received := make(chan struct{}, msgs)
+				switch mode {
+				case "Consume":
+					cc, err := c.Consume(func(jetstream.Msg) { received <- struct{}{} }, jetstream.PullMaxMessages(4))
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(cc.Stop)
+				case "Messages":
+					it, err := c.Messages(jetstream.PullMaxMessages(4))
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(it.Stop)
+					go func() {
+						for {
+							if _, err := it.Next(); err != nil {
+								return
+							}
+							received <- struct{}{}
+						}
+					}()
+				}
+				expect := func(n int, when string) {
+					t.Helper()
+					for i := range n {
+						select {
+						case <-received:
+						case <-time.After(5 * time.Second):
+							t.Fatalf("Expected %d messages %s; got %d", n, when, i)
+						}
+					}
+				}
+
+				select {
+				case <-d.held:
+				case <-time.After(5 * time.Second):
+					t.Fatal("Second pull request was not sent")
+				}
+				expect(7, "while the pull request is being published")
+				// Let the consumer finish with the last message, so that
+				// only the publish returning can trigger the next pull request.
+				time.Sleep(100 * time.Millisecond)
+				release()
+				expect(msgs-7, "after the pull request was published")
+			})
+		})
+	}
 }

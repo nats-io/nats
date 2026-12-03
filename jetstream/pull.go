@@ -93,7 +93,7 @@ type (
 		name    string
 		info    atomic.Pointer[ConsumerInfo]
 		subs    syncx.Map[string, *pullSubscription]
-		pinID   string
+		pinID   atomic.Pointer[string]
 
 		// checkingResource is set while a check started by
 		// startResourceCheck runs, so the subscriptions of this handle run
@@ -155,7 +155,6 @@ type (
 		errs              chan error
 		pending           pendingMsgs
 		hbMonitor         *hbMonitor
-		fetchInProgress   atomic.Uint32
 		closed            atomic.Uint32
 		draining          atomic.Uint32
 		done              chan struct{}
@@ -499,7 +498,7 @@ func (s *pullSubscription) checkPending() {
 	// PullMaxMessagesWithBytesLimit
 	if (s.pending.msgCount < s.consumeOpts.ThresholdMessages ||
 		(s.pending.byteCount < s.consumeOpts.ThresholdBytes && s.consumeOpts.MaxBytes != 0 && !s.consumeOpts.LimitSize)) &&
-		s.fetchInProgress.Load() == 0 {
+		len(s.fetchNext) == 0 {
 
 		var batchSize, maxBytes int
 		batchSize = s.consumeOpts.MaxMessages - s.pending.msgCount
@@ -1270,8 +1269,6 @@ func (s *pullSubscription) pullMessages(subject string) {
 	for {
 		select {
 		case req := <-s.fetchNext:
-			s.fetchInProgress.Store(1)
-
 			if err := s.pull(req, subject); err != nil {
 				if errors.Is(err, ErrMsgIteratorClosed) {
 					s.cleanup()
@@ -1284,7 +1281,6 @@ func (s *pullSubscription) pullMessages(subject string) {
 				case <-s.done:
 				}
 			}
-			s.fetchInProgress.Store(0)
 		case <-s.done:
 			s.cleanup()
 			return
@@ -1459,13 +1455,14 @@ func (consumeOpts *consumeOpts) setDefaults(ordered bool) error {
 }
 
 func (c *pullConsumer) getPinID() string {
-	c.Lock()
-	defer c.Unlock()
-	return c.pinID
+	if pinID := c.pinID.Load(); pinID != nil {
+		return *pinID
+	}
+	return ""
 }
 
 func (c *pullConsumer) setPinID(pinID string) {
-	c.Lock()
-	defer c.Unlock()
-	c.pinID = pinID
+	if c.getPinID() != pinID {
+		c.pinID.Store(new(pinID))
+	}
 }
