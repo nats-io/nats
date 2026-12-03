@@ -1307,7 +1307,7 @@ func (o *objResult) Read(p []byte) (n int, err error) {
 
 	r.SetReadDeadline(readDeadline)
 	n, err = r.Read(p)
-	if err, ok := err.(net.Error); ok && err.Timeout() {
+	if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
 		if ctx != nil {
 			select {
 			case <-ctx.Done():
@@ -1317,6 +1317,9 @@ func (o *objResult) Read(p []byte) (n int, err error) {
 					return 0, ErrTimeout
 				}
 			default:
+				if deadline, hasDeadline := ctx.Deadline(); hasDeadline && !time.Now().Before(deadline) {
+					return 0, ErrTimeout
+				}
 				err = nil
 			}
 		}
