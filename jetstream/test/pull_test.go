@@ -1325,6 +1325,72 @@ func TestPullConsumerMessages(t *testing.T) {
 		})
 	})
 
+	t.Run("with max bytes, message that never fits", func(t *testing.T) {
+		withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+			ctx := newTesterCtx(t, 10*time.Second)
+			s, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO.*"}})
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			c, err := s.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{AckPolicy: jetstream.AckExplicitPolicy})
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			for _, data := range [][]byte{[]byte("small"), make([]byte, 1024), []byte("after")} {
+				if _, err := js.Publish(ctx, "FOO.1", data); err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+			}
+			reqs, err := nc.SubscribeSync(fmt.Sprintf("$JS.API.CONSUMER.MSG.NEXT.foo.%s", c.CachedInfo().Name))
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			it, err := c.Messages(jetstream.PullMaxBytes(100), jetstream.PullExpiry(2*time.Second))
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			defer it.Stop()
+
+			msg, err := it.Next()
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			if string(msg.Data()) != "small" {
+				t.Fatalf("Unexpected message: %q", msg.Data())
+			}
+			msg.Ack()
+			// not terminal: Next keeps returning it, about once a heartbeat
+			start := time.Now()
+			for i := 0; i < 3; i++ {
+				if _, err := it.Next(); !errors.Is(err, jetstream.ErrMaxBytesExceeded) {
+					t.Fatalf("Expected ErrMaxBytesExceeded; got %v", err)
+				}
+			}
+			if elapsed := time.Since(start); elapsed < 1500*time.Millisecond {
+				t.Fatalf("Expected Next to wait between pulls; 3 errors took %v", elapsed)
+			}
+			n, _, err := reqs.Pending()
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			if n > 10 {
+				t.Fatalf("Expected at most 10 pull requests; got %d", n)
+			}
+			t.Logf("pull requests: %d", n)
+
+			if err := s.DeleteMsg(ctx, 2); err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			msg, err = it.Next(jetstream.NextMaxWait(3 * time.Second))
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			if string(msg.Data()) != "after" {
+				t.Fatalf("Unexpected message: %q", msg.Data())
+			}
+		})
+	})
+
 	t.Run("with auto unsubscribe", func(t *testing.T) {
 		withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
 			ctx := newTesterCtx(t, 5*time.Minute)
@@ -2290,6 +2356,196 @@ func TestPullConsumerConsume(t *testing.T) {
 				}
 			}
 		})
+	})
+
+	t.Run("with max bytes, message that never fits", func(t *testing.T) {
+		for _, opt := range []jetstream.PullConsumeOpt{
+			jetstream.PullMaxBytes(100),
+			jetstream.PullMaxMessagesWithBytesLimit(10, 100),
+		} {
+			withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+				ctx := newTesterCtx(t, 10*time.Second)
+				s, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO.*"}})
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				c, err := s.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{AckPolicy: jetstream.AckExplicitPolicy})
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				for _, data := range [][]byte{[]byte("small"), make([]byte, 1024), []byte("after")} {
+					if _, err := js.Publish(ctx, "FOO.1", data); err != nil {
+						t.Fatalf("Unexpected error: %v", err)
+					}
+				}
+				reqs, err := nc.SubscribeSync(fmt.Sprintf("$JS.API.CONSUMER.MSG.NEXT.foo.%s", c.CachedInfo().Name))
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+
+				msgs := make(chan string, 10)
+				errs := make(chan error, 100)
+				cc, err := c.Consume(func(msg jetstream.Msg) {
+					msg.Ack()
+					msgs <- string(msg.Data())
+				}, opt, jetstream.PullExpiry(2*time.Second), jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
+					errs <- err
+				}))
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				defer cc.Stop()
+
+				if got := <-msgs; got != "small" {
+					t.Fatalf("Unexpected message: %q", got)
+				}
+				select {
+				case err := <-errs:
+					if !errors.Is(err, jetstream.ErrMaxBytesExceeded) {
+						t.Fatalf("Expected ErrMaxBytesExceeded; got %v", err)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("Timeout waiting for ErrMaxBytesExceeded")
+				}
+
+				// the heartbeat is 1s, so the client pulls about once a second
+				// instead of in a tight loop
+				time.Sleep(2500 * time.Millisecond)
+				n, _, err := reqs.Pending()
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				if n > 10 {
+					t.Fatalf("Expected at most 10 pull requests; got %d", n)
+				}
+				if len(errs) > 4 {
+					t.Fatalf("Expected at most 4 more errors; got %d", len(errs))
+				}
+				for len(errs) > 0 {
+					if err := <-errs; !errors.Is(err, jetstream.ErrMaxBytesExceeded) {
+						t.Fatalf("Expected ErrMaxBytesExceeded; got %v", err)
+					}
+				}
+				t.Logf("pull requests: %d", n)
+
+				// once the message is gone, the consumer picks up the next one
+				if err := s.DeleteMsg(ctx, 2); err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				select {
+				case got := <-msgs:
+					if got != "after" {
+						t.Fatalf("Unexpected message: %q", got)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatal("Timeout waiting for the message after the large one")
+				}
+			})
+		}
+	})
+
+	t.Run("with max bytes, message that fits after a split pull", func(t *testing.T) {
+		withJSServer(t, func(t *testing.T, nc *nats.Conn, js jetstream.JetStream) {
+			ctx := newTesterCtx(t, 10*time.Second)
+			s, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO.*"}})
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			c, err := s.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{AckPolicy: jetstream.AckExplicitPolicy})
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			size := deliveredMsgSize(t, js, c, "FOO.1", []byte("small"))
+			// After the small message, the rest of the first pull is too
+			// small for the second one, and so is the pull sent to refill.
+			// The second message still fits in a whole pull.
+			for _, data := range [][]byte{[]byte("small"), make([]byte, len("small")+size/4)} {
+				if _, err := js.Publish(ctx, "FOO.1", data); err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+			}
+			reqs, err := nc.SubscribeSync(fmt.Sprintf("$JS.API.CONSUMER.MSG.NEXT.foo.%s", c.CachedInfo().Name))
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			reqs.SetPendingLimits(-1, -1)
+
+			msgs := make(chan jetstream.Msg, 2)
+			cc, err := c.Consume(func(msg jetstream.Msg) {
+				msg.Ack()
+				msgs <- msg
+			}, jetstream.PullMaxBytes(size*3/2), jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
+				t.Errorf("Unexpected error: %v", err)
+			}))
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			defer cc.Stop()
+			for i := 0; i < 2; i++ {
+				select {
+				case <-msgs:
+				case <-time.After(2 * time.Second):
+					t.Fatalf("Timeout waiting for message %d", i+1)
+				}
+			}
+			n, _, err := reqs.Pending()
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			t.Logf("pull requests: %d", n)
+			if n > 10 {
+				t.Fatalf("Expected at most 10 pull requests; got %d", n)
+			}
+		})
+	})
+
+	t.Run("with max bytes, no errors when pulls end on max bytes", func(t *testing.T) {
+		for _, opt := range []jetstream.PullConsumeOpt{
+			jetstream.PullMaxBytes(1000),
+			jetstream.PullMaxMessagesWithBytesLimit(10, 1000),
+		} {
+			withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
+				ctx := newTesterCtx(t, 10*time.Second)
+				s, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "foo", Subjects: []string{"FOO.*"}})
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				c, err := s.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{AckPolicy: jetstream.AckExplicitPolicy})
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				// 300 byte messages don't fill a 1000 byte pull evenly, so
+				// the server ends pulls with Message Size Exceeds MaxBytes
+				for i := 0; i < 100; i++ {
+					if _, err := js.Publish(ctx, "FOO.1", make([]byte, 300)); err != nil {
+						t.Fatalf("Unexpected error: %v", err)
+					}
+				}
+				var received atomic.Int32
+				done := make(chan struct{})
+				errs := make(chan error, 100)
+				cc, err := c.Consume(func(msg jetstream.Msg) {
+					msg.Ack()
+					if received.Add(1) == 100 {
+						close(done)
+					}
+				}, opt, jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
+					errs <- err
+				}))
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				defer cc.Stop()
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Fatalf("Received %d of 100 messages", received.Load())
+				}
+				if len(errs) > 0 {
+					t.Fatalf("Unexpected error: %v", <-errs)
+				}
+			})
+		}
 	})
 
 	t.Run("with auto unsubscribe", func(t *testing.T) {

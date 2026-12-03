@@ -172,6 +172,19 @@ type (
 		activity atomic.Uint64
 		// noResponders counts 503s in a row: any other message resets it.
 		noResponders atomic.Uint32
+		// stalledUntil is set when the next message can never fit in a
+		// pull (see handleStatusMsg). checkPending sends no pull before it,
+		// so the client doesn't re-pull in a tight loop.
+		stalledUntil time.Time
+		// stallTimer calls checkPending once stalledUntil passes (Consume
+		// only). Created with the subscription, read-only after that.
+		stallTimer *time.Timer
+		// minNextBytes is a lower bound on the size of the next message,
+		// learned from "Message Size Exceeds MaxBytes" statuses: the message
+		// didn't fit in the bytes left in that pull. No pull smaller than
+		// this is sent, so a pull budget split across requests gets merged
+		// back into one pull the message fits in.
+		minNextBytes int
 	}
 
 	pendingMsgs struct {
@@ -267,6 +280,17 @@ func (p *pullConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt) (
 	sub.connStatusChanged = p.js.conn.StatusChanged(nats.CONNECTED, nats.RECONNECTING, nats.CLOSED)
 
 	sub.hbMonitor = sub.scheduleHeartbeatCheck(consumeOpts.Heartbeat)
+	if consumeOpts.MaxBytes > 0 {
+		sub.stallTimer = time.AfterFunc(time.Hour, func() {
+			sub.Lock()
+			defer sub.Unlock()
+			if sub.closed.Load() == 1 {
+				return
+			}
+			sub.checkPending()
+		})
+		sub.stallTimer.Stop()
+	}
 
 	p.subs.Store(sub.id, sub)
 	p.Unlock()
@@ -299,6 +323,9 @@ func (p *pullConsumer) Consume(handler MessageHandler, opts ...PullConsumeOpt) (
 			termErr, notifyErr := sub.handleStatusMsg(msg, msgErr)
 			if termErr == nil {
 				sub.checkPending()
+				if !sub.stalledUntil.IsZero() && sub.stallTimer != nil {
+					sub.stallTimer.Reset(time.Until(sub.stalledUntil))
+				}
 				if sub.hbMonitor != nil {
 					sub.hbMonitor.Reset(2 * consumeOpts.Heartbeat)
 				}
@@ -478,6 +505,7 @@ func (s *pullSubscription) resetPendingMsgs() {
 // decrementPendingMsgs decrements pending message count and byte count
 // lock should be held before calling this method
 func (s *pullSubscription) decrementPendingMsgs(msg *nats.Msg) {
+	s.minNextBytes = 0
 	s.pending.msgCount--
 	if s.consumeOpts.MaxBytes != 0 && !s.consumeOpts.LimitSize {
 		s.pending.byteCount -= msg.Size()
@@ -494,6 +522,13 @@ func (s *pullSubscription) incrementDeliveredMsgs() {
 // the buffer to trigger a new pull request.
 // lock should be held before calling this method
 func (s *pullSubscription) checkPending() {
+	if !s.stalledUntil.IsZero() {
+		if time.Now().Before(s.stalledUntil) {
+			return
+		}
+		s.stalledUntil = time.Time{}
+		s.minNextBytes = 0
+	}
 	// check if we went below any threshold
 	// we don't want to track bytes threshold if either it's not set or we used
 	// PullMaxMessagesWithBytesLimit
@@ -510,6 +545,10 @@ func (s *pullSubscription) checkPending() {
 				maxBytes = s.consumeOpts.MaxBytes - s.pending.byteCount
 				// when working with max bytes only, always ask for full batch
 				batchSize = s.consumeOpts.MaxMessages
+			}
+			if maxBytes < s.minNextBytes {
+				// the next message wouldn't fit, wait for more budget
+				return
 			}
 		}
 		if s.consumeOpts.StopAfter > 0 {
@@ -717,9 +756,26 @@ func (s *pullSubscription) Next(opts ...NextOpt) (Msg, error) {
 		return nil, ErrMsgIteratorClosed
 	}
 
+	var stallTimer *time.Timer
+	defer func() {
+		if stallTimer != nil {
+			stallTimer.Stop()
+		}
+	}()
 	for {
 		s.checkPending()
+		var stallCh <-chan time.Time
+		if !s.stalledUntil.IsZero() {
+			if stallTimer == nil {
+				stallTimer = time.NewTimer(time.Until(s.stalledUntil))
+			} else {
+				stallTimer.Reset(time.Until(s.stalledUntil))
+			}
+			stallCh = stallTimer.C
+		}
 		select {
+		case <-stallCh:
+			continue
 		case msg, ok := <-s.msgs:
 			if !ok {
 				// if msgs channel is closed, it means that subscription was either drained or stopped
@@ -755,6 +811,9 @@ func (s *pullSubscription) Next(opts ...NextOpt) (Msg, error) {
 				}
 				if errors.Is(notifyErr, nats.ErrNoResponders) {
 					s.startResourceCheck()
+				}
+				if errors.Is(notifyErr, ErrMaxBytesExceeded) {
+					return nil, notifyErr
 				}
 				continue
 			}
@@ -841,6 +900,23 @@ func (s *pullSubscription) handleStatusMsg(msg *nats.Msg, msgErr error) (error, 
 		if s.pending.byteCount < 0 {
 			s.pending.byteCount = 0
 		}
+	}
+	// The server ends a pull with "Message Size Exceeds MaxBytes" whenever
+	// the next message doesn't fit in what's left of the pull's max bytes,
+	// which is normal while consuming. Only a pull for the whole MaxBytes
+	// that got nothing means the next message can never fit: report it,
+	// and wait a heartbeat interval before pulling again, since every pull
+	// gets the same answer until the message is gone.
+	if errors.Is(msgErr, ErrMaxBytesExceeded) && s.consumeOpts.MaxBytes > 0 {
+		s.minNextBytes = max(s.minNextBytes, bytesLeft+1)
+	}
+	if errors.Is(msgErr, ErrMaxBytesExceeded) && s.consumeOpts.MaxBytes > 0 && s.minNextBytes > s.consumeOpts.MaxBytes {
+		wait := s.consumeOpts.Heartbeat
+		if wait <= 0 {
+			wait = s.consumeOpts.Expires
+		}
+		s.stalledUntil = time.Now().Add(wait)
+		return nil, fmt.Errorf("%w: next message is larger than %d bytes", ErrMaxBytesExceeded, s.consumeOpts.MaxBytes)
 	}
 	return nil, nil
 }
@@ -1330,6 +1406,9 @@ func (s *pullSubscription) cleanup() {
 	}
 	if s.hbMonitor != nil {
 		s.hbMonitor.Close()
+	}
+	if s.stallTimer != nil {
+		s.stallTimer.Stop()
 	}
 	if s.subscription == nil || !s.subscription.IsValid() {
 		s.closed.Store(1)

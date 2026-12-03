@@ -313,6 +313,10 @@ func (s *orderedSubscription) Next(opts ...NextOpt) (Msg, error) {
 			if errors.Is(err, nats.ErrTimeout) {
 				return nil, err
 			}
+			// the consumer is fine, recreating it won't make the message fit
+			if errors.Is(err, ErrMaxBytesExceeded) {
+				return nil, err
+			}
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, err
 			}
