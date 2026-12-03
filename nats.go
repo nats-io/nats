@@ -723,6 +723,9 @@ type natsReader struct {
 	buf []byte
 	off int
 	n   int
+	// err is a read error that came with data. It is returned by the next
+	// Read, after that data has been handed out.
+	err error
 }
 
 type natsWriter struct {
@@ -2383,7 +2386,7 @@ func (nc *Conn) bindToNewConn() {
 	bw := nc.bw
 	bw.w, bw.conn, bw.bufs, bw.partialWriteErr = nc.newWriter(), nc.conn, nil, nil
 	br := nc.br
-	br.r, br.n, br.off = nc.conn, 0, -1
+	br.r, br.n, br.off, br.err = nc.conn, 0, -1, nil
 }
 
 func (nc *Conn) newWriter() io.Writer {
@@ -2495,8 +2498,19 @@ func (r *natsReader) Read() ([]byte, error) {
 		r.off = -1
 		return r.buf[off:r.n], nil
 	}
+	if err := r.err; err != nil {
+		r.err = nil
+		return nil, err
+	}
 	var err error
 	r.n, err = r.r.Read(r.buf)
+	// A reader may return data together with an error, for instance a TLS
+	// 1.2 connection when the close_notify alert is read along with the last
+	// record. Hand out the data first, it may hold the -ERR that explains
+	// why the server closed the connection.
+	if r.n > 0 && err != nil {
+		r.err, err = err, nil
+	}
 	return r.buf[:r.n], err
 }
 
