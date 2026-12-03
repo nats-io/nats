@@ -121,7 +121,7 @@ func TestHeaderMultiLine(t *testing.T) {
 }
 
 func TestHeaderValidKeys(t *testing.T) {
-	const validChars = "!#$%&'*+-.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ^_`abcdefghijklmnopqrstuvwxyz|~"
+	const validChars = "!\"#$%&'()*+,-./0123456789;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
 
 	m := NewMsg("foo")
 	m.Header = Header{
@@ -136,10 +136,12 @@ func TestHeaderInvalidKeys(t *testing.T) {
 	testKeys := []string{
 		"",       // Empty string
 		":",      // Illegal printable ASCII character
+		" ",      // Illegal printable ASCII character
 		"\r",     // Non-printable ASCII character
 		"\n",     // Non-printable ASCII character
 		"\t",     // Non-printable ASCII character
 		"\x00",   // Non-printable ASCII character
+		"\x7f",   // Non-printable ASCII character
 		"→",      // Standard Unicode character
 		"\u200b", // Non-printable Unicode character
 	}

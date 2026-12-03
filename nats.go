@@ -1020,16 +1020,10 @@ var validHeaderKeyChars = makeValidHeaderKeyAsciiSet()
 func makeValidHeaderKeyAsciiSet() asciiSet {
 
 	// ADR-4 specifies that header keys must be printable ASCII characters
-	// (e.g. those in the range [33, 126]), except for colons. This
-	// implementation is very slightly stricter, as it disallows several
-	// additional special characters.
-	const forbiddenChars = "\"()/,:;<=>?@[\\]{}"
-
+	// (e.g. those in the range [33, 126]), except for colons.
 	var as asciiSet
-	for i := rune(33); i <= rune(126); i++ {
-		if !strings.ContainsRune(forbiddenChars, i) {
-			as[i] = true
-		}
+	for i := 33; i <= 126; i++ {
+		as[i] = i != ':'
 	}
 	return as
 }
