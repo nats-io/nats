@@ -2216,6 +2216,50 @@ func TestForceReconnectRestoresBackoff(t *testing.T) {
 	}
 }
 
+// A publish with headers made before the first successful connect must be
+// buffered like any other publish, not rejected with ErrHeadersNotSupported.
+// While the client is still performing the initial connect
+// (RetryOnFailedConnect), it has not received any server INFO yet, so
+// nc.info is the zero value and a headers check against it would always
+// fail. See #2281.
+func TestPublishWithHeadersBeforeFirstConnect(t *testing.T) {
+	dialer := &failDialer{attempts: make(chan struct{}, 16)}
+	nc, err := Connect(DefaultURL,
+		SetCustomDialer(dialer),
+		RetryOnFailedConnect(true),
+		MaxReconnects(-1),
+		ReconnectWait(10*time.Millisecond),
+		ReconnectJitter(0, 0),
+	)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	defer nc.Close()
+
+	// Wait for the initial connect attempt, so we are really in the
+	// initial-connect phase with a zero ServerInfo.
+	select {
+	case <-dialer.attempts:
+	case <-time.After(3 * time.Second):
+		t.Fatal("No initial connect attempt")
+	}
+	if nc.Status() != RECONNECTING {
+		t.Fatalf("Status = %v, want RECONNECTING", nc.Status())
+	}
+	if nc.HeadersSupported() {
+		t.Fatal("HeadersSupported() is true before any INFO was received")
+	}
+
+	msg := NewMsg("foo")
+	msg.Header.Set("X-Test", "1")
+	if err := nc.PublishMsg(msg); err != nil {
+		t.Fatalf("PublishMsg with headers before first connect: %v, want it buffered (nil)", err)
+	}
+	if err := nc.Publish("foo", []byte("hello")); err != nil {
+		t.Fatalf("Publish without headers before first connect: %v", err)
+	}
+}
+
 // A tls:// URL given through SetServerPool makes the client ask for TLS from
 // every server, as one given at connect does.
 func TestSetServerPoolWithTLSURLAsksForTLS(t *testing.T) {
