@@ -1468,11 +1468,7 @@ func TestObjectCloseUnblocksRead(t *testing.T) {
 	})
 }
 
-// TestObjectReadTimeoutDoesNotShadowContext is a regression test for
-// https://github.com/nats-io/nats.go/issues/2289:
-// 1. With a live context that has no deadline, hitting readTimeout must return (0, nil) rather than i/o timeout.
-// 2. With a context that has a deadline, exceeding the deadline must return nats.ErrTimeout reliably.
-func TestObjectReadTimeoutDoesNotShadowContext(t *testing.T) {
+func TestObjectReadTimeoutReturnsErrTimeout(t *testing.T) {
 	withJSServer(t, func(t *testing.T, nc *nats.Conn) {
 		js, err := nc.JetStream(nats.MaxWait(50 * time.Millisecond))
 		expectOk(t, err)
@@ -1483,29 +1479,30 @@ func TestObjectReadTimeoutDoesNotShadowContext(t *testing.T) {
 		_, err = obs.PutString("A", "abc")
 		expectOk(t, err)
 
-		// Purge the chunks so Get waits without receiving data.
 		expectOk(t, js.PurgeStream("OBJ_OBJS_TIMEOUT", &nats.StreamPurgeRequest{Subject: "$O.OBJS_TIMEOUT.C.>"}))
+
+		_, gerr := obs.GetBytes("A")
+		if !errors.Is(gerr, nats.ErrTimeout) {
+			t.Fatalf("expected nats.ErrTimeout without context, got %v (%T)", gerr, gerr)
+		}
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
+		_, gerr = obs.GetBytes("A", nats.Context(ctx))
+		if !errors.Is(gerr, nats.ErrTimeout) {
+			t.Fatalf("expected nats.ErrTimeout with deadline-free context after MaxWait, got %v (%T)", gerr, gerr)
+		}
+
 		res, err := obs.Get("A", nats.Context(ctx))
 		expectOk(t, err)
 		defer res.Close()
 
-		// Beyond readTimeout (50ms), Read returns (0, nil) while ctx has no deadline and is still live.
-		n, err := res.Read(make([]byte, 64))
-		if n != 0 || err != nil {
-			t.Fatalf("expected (0, nil) on live context after readTimeout, got (%d, %v)", n, err)
-		}
-
-		// When ctx is canceled, Read returns context.Canceled.
 		cancel()
 		_, err = res.Read(make([]byte, 64))
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled after cancel, got %v", err)
 		}
 
-		// With a context deadline, repeated Get calls must consistently return nats.ErrTimeout.
 		for i := 0; i < 10; i++ {
 			dctx, dcancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 			_, gerr := obs.GetBytes("A", nats.Context(dctx))

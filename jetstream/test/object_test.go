@@ -1739,10 +1739,6 @@ func TestObjectCloseUnblocksRead(t *testing.T) {
 	})
 }
 
-// TestObjectReadTimeoutReturnsErrTimeout is a regression test for
-// https://github.com/nats-io/nats.go/issues/2289: exceeding a context deadline
-// during objResult.Read must consistently return nats.ErrTimeout instead of
-// leaking the underlying pipe *net.OpError.
 func TestObjectReadTimeoutReturnsErrTimeout(t *testing.T) {
 	withJSServer(t, func(t *testing.T, _ *nats.Conn, js jetstream.JetStream) {
 		ctx := newTesterCtx(t, 30*time.Second)

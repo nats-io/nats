@@ -1308,21 +1308,10 @@ func (o *objResult) Read(p []byte) (n int, err error) {
 	r.SetReadDeadline(readDeadline)
 	n, err = r.Read(p)
 	if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-		if ctx != nil {
-			select {
-			case <-ctx.Done():
-				if ctx.Err() == context.Canceled {
-					return 0, ctx.Err()
-				} else {
-					return 0, ErrTimeout
-				}
-			default:
-				if deadline, hasDeadline := ctx.Deadline(); hasDeadline && !time.Now().Before(deadline) {
-					return 0, ErrTimeout
-				}
-				err = nil
-			}
+		if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
+			return 0, ctx.Err()
 		}
+		return 0, ErrTimeout
 	}
 	if err == io.EOF {
 		// Make sure the digest matches.
