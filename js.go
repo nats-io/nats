@@ -847,10 +847,21 @@ func (js *js) getPAF(id string) *pubAckFuture {
 	return js.pafs[id]
 }
 
-// clearPAF will remove a PubAckFuture that was registered.
+// clearPAF will remove a PubAckFuture that was registered and release
+// anyone stalled or waiting on PublishAsyncComplete.
 func (js *js) clearPAF(id string) {
 	js.mu.Lock()
 	delete(js.pafs, id)
+	// Check on anyone stalled and waiting.
+	if js.stc != nil && len(js.pafs) < js.opts.maxpa {
+		close(js.stc)
+		js.stc = nil
+	}
+	// Check on anyone waiting on done status.
+	if js.dch != nil && len(js.pafs) == 0 {
+		close(js.dch)
+		js.dch = nil
+	}
 	js.mu.Unlock()
 }
 
